@@ -542,12 +542,13 @@ def _history_mentions(conn, references, after_id=0):
     prefixes = sorted({reference['sha256'] for reference in references})
     # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
     # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
-    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
-             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content, api_content FROM messages '
+             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value) OR instr(api_content, digests.value))' + (' AND id>?' if after_id else ''))
     mentioned = set()
-    for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
-        text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
-        mentioned.update(raw for needle, raw in needles.items() if needle in text)
+    for row in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
+        for content in row:
+            text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
+            mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
 
 
@@ -559,24 +560,15 @@ def _collectable(references, root):
 def release_unheld_media(db, references, *, retain_history=True):
     """Delete unowned references, preserving accepted admission and retained transcript owners.
 
-    The history owner check is one read-snapshot pass over messages, outside the write lock; under
-    the lock only rows inserted after that snapshot (an indexed id range) are re-checked. A new
-    transcript mention of a retained image comes from an admission holding it (re-checked under the
-    lock) or from a copied row (branch/compress insert, caught by the range)."""
+    History is rechecked under the write lock, including existing rows: api_content can be
+    backfilled in place after the initial snapshot, without increasing the row id."""
     root = _media_root()
     references = _collectable(references or (), root)
     if not references:
         return 0
-    seen, last_id = set(), 0
     if retain_history:
         with db._read_ctx() as conn:
-            conn.execute('BEGIN')  # one snapshot: the id watermark and the scan agree
-            try:
-                last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
-                seen = _history_mentions(conn, references)
-            finally:
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
+            seen = _history_mentions(conn, references)
         references = [reference for reference in references if reference['path'] not in seen]
         if not references:
             return 0
@@ -586,7 +578,7 @@ def release_unheld_media(db, references, *, retain_history=True):
         if identities is None:
             return 0
         if retain_history:
-            held |= _history_mentions(conn, references, after_id=last_id)
+            held |= _history_mentions(conn, references)
         released = 0
         for reference in references:
             path = Path(reference['path'])

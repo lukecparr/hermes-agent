@@ -100,6 +100,59 @@ def test_recovery_protects_queued_history_and_foreign_shared_files(tmp_path, mon
         assert other.read_bytes() == b'other'
 
 
+def test_recovery_preserves_api_content_only_reference(tmp_path, monkeypatch):
+    from gateway.session_shared_media_private import private_store, capture_private, recover_private
+    from hermes_state import SessionDB
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    db.create_session('session', source='test')
+    with private_store() as root:
+        ref = capture_private(root, 'sidecar.txt', b'private')
+        db.append_message('session', 'user', 'ordinary text')
+        assert db.set_latest_user_api_content('session', 'ordinary text', ref['path']) == 1
+        assert recover_private(root, db, older_than=time.time() + 10) == 0
+        assert Path(ref['path']).read_bytes() == b'private'
+
+
+def test_shared_collector_preserves_api_content_only_reference(tmp_path, monkeypatch):
+    from gateway.session_ingress_media import capture_native_media, release_unheld_media
+    from hermes_state import SessionDB
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    db.create_session('session', source='test')
+    source = tmp_path / 'source.txt'
+    source.write_bytes(b'shared')
+    ref = capture_native_media([source])[0]
+    db.append_message('session', 'user', 'ordinary text')
+    assert db.set_latest_user_api_content('session', 'ordinary text', ref['path']) == 1
+    assert release_unheld_media(db, [ref]) == 0
+    assert Path(ref['path']).read_bytes() == b'shared'
+
+
+def test_shared_collector_rechecks_backfilled_old_row(tmp_path, monkeypatch):
+    import gateway.session_ingress_media as media
+    from hermes_state import SessionDB
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    db.create_session('session', source='test')
+    source = tmp_path / 'source.txt'
+    source.write_bytes(b'shared')
+    ref = media.capture_native_media([source])[0]
+    db.append_message('session', 'user', 'ordinary text')
+    original = media._history_mentions
+    calls = 0
+    def backfill_between_scans(conn, references, after_id=0):
+        nonlocal calls
+        result = original(conn, references, after_id)
+        calls += 1
+        if calls == 1:
+            assert db.set_latest_user_api_content('session', 'ordinary text', ref['path']) == 1
+        return result
+    monkeypatch.setattr(media, '_history_mentions', backfill_between_scans)
+    assert media.release_unheld_media(db, [ref]) == 0
+    assert Path(ref['path']).read_bytes() == b'shared'
+
+
 def test_recovery_refuses_foreign_database(tmp_path, monkeypatch):
     from gateway.session_shared_media_private import private_store, capture_private, recover_private
     from hermes_state import SessionDB

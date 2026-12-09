@@ -156,7 +156,8 @@ def recover_private(root, db, *, older_than):
     def collect(conn):
         admissions = [str(row[0]) for row in conn.execute(
             "SELECT payload_json FROM session_admissions WHERE status != 'terminal'")]
-        history = [str(row[0]) for row in conn.execute('SELECT content FROM messages')]
+        history = [str(value) for row in conn.execute('SELECT content, api_content FROM messages')
+                   for value in row if value is not None]
         retained = admissions + history
         count = 0
         for owner in owners:
