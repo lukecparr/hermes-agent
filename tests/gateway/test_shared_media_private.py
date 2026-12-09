@@ -114,6 +114,45 @@ def test_recovery_preserves_api_content_only_reference(tmp_path, monkeypatch):
         assert Path(ref['path']).read_bytes() == b'private'
 
 
+def test_recovery_revalidates_namespace_once_not_once_per_owner(tmp_path, monkeypatch):
+    import gateway.session_shared_media_private as media
+    from hermes_state import SessionDB
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    with media.private_store() as root:
+        for i in range(8):
+            media.capture_private(root, f'{i}.txt', b'orphan')
+        inspect = media.inspect_private_owners
+        calls = []
+        def counted(root):
+            calls.append(1)
+            return inspect(root)
+        monkeypatch.setattr(media, 'inspect_private_owners', counted)
+        assert media.recover_private(root, db, older_than=time.time() + 10) == 8
+        assert len(calls) == 2
+
+
+def test_recovery_revalidates_before_any_delete(tmp_path, monkeypatch):
+    import gateway.session_shared_media_private as media
+    from hermes_state import SessionDB
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    with media.private_store() as root:
+        refs = [media.capture_private(root, f'{i}.txt', b'orphan') for i in range(2)]
+        inspect = media.inspect_private_owners
+        calls = 0
+        def changed(root):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                (root / 'unexpected').symlink_to(tmp_path)
+            return inspect(root)
+        monkeypatch.setattr(media, 'inspect_private_owners', changed)
+        with pytest.raises(OSError, match='unsafe private owner'):
+            media.recover_private(root, db, older_than=time.time() + 10)
+        assert all(Path(ref['path']).exists() for ref in refs)
+
+
 def test_shared_collector_preserves_api_content_only_reference(tmp_path, monkeypatch):
     from gateway.session_ingress_media import capture_native_media, release_unheld_media
     from hermes_state import SessionDB

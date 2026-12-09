@@ -159,6 +159,11 @@ def recover_private(root, db, *, older_than):
         history = [str(value) for row in conn.execute('SELECT content, api_content FROM messages')
                    for value in row if value is not None]
         retained = admissions + history
+        # The private-store lock fences every cooperating capture and recovery.
+        # Revalidate once under both locks, before deleting anything; scanning
+        # the whole namespace per owner makes a backlog quadratic while the
+        # SQLite writer lock is held.
+        current_owners = {o['owner']: o for o in inspect_private_owners(root)}
         count = 0
         for owner in owners:
             # The random owner is present in every canonical path. Matching it
@@ -167,9 +172,7 @@ def recover_private(root, db, *, older_than):
             if any(owner['owner'] in text for text in retained):
                 continue
             directory = root / owner['owner']
-            # Revalidate the entire namespace before any deletion: malformed
-            # entries, links or unexpected files stop this sweep entirely.
-            current = next((o for o in inspect_private_owners(root) if o['owner'] == owner['owner']), None)
+            current = current_owners.get(owner['owner'])
             if current is None or current['mtime'] >= older_than:
                 continue
             for item in current['files']:
