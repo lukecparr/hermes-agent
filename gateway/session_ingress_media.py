@@ -271,7 +271,7 @@ def _open_regular(path):
     return os.fdopen(fd, 'rb')
 
 
-def capture_native_media(paths):
+def capture_native_media(paths, *, before_publish=None):
     from gateway.platforms.base import get_inbound_media_max_bytes, validate_inbound_media_size
     references = []
     limit = max(0, get_inbound_media_max_bytes())
@@ -285,6 +285,8 @@ def capture_native_media(paths):
         for value in paths:
             _capture_file(Path(value), limit, total, references, staged)
             total = sum(reference['size'] for reference in references)
+        if before_publish is not None:
+            before_publish(references, staged)
         for temporary, reference in zip(staged, references):
             target = Path(reference['path'])
             root = target.parent.parent
@@ -414,11 +416,12 @@ def _file_identity(path):
 
 
 def _held_file_identities(paths, root):
+    from gateway.session_shared_media_private import is_private_path
     identities = set()
     try:
         for value in paths:
             path = Path(value)
-            if path.parent.parent != root or path.parent.resolve() != path.parent:
+            if not is_private_path(path) and (path.parent.parent != root or path.parent.resolve() != path.parent):
                 return None
             identities.add(_file_identity(path))
     except (OSError, ValueError):
@@ -452,6 +455,17 @@ def release_admission_media(db, admission_id):
     # collects them through ``retire_media``; ``sweep_settled_media`` bounds the rest at main's 24 h.
     released = release_unheld_media(db, admission_media_references(row['payload']))
     released += release_unheld_media(db, hosted_document_references(row['request_id'], row['payload']))
+    from gateway.session_shared_media_private import is_private_path, private_store, recover_private
+    if any(is_private_path(reference['path']) for reference in admission_media_references(row['payload'])):
+        # The experimental namespace owns its own lock and cannot be swept by
+        # the native cache collector. Fail closed if recovery cannot inspect it.
+        import time
+        from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
+        try:
+            with private_store() as private:
+                released += recover_private(private, db, older_than=time.time() - MEDIA_CACHE_MAX_AGE_HOURS * 3600)
+        except (OSError, ValueError, sqlite3.DatabaseError):
+            logger.warning('Private media recovery failed; retaining files', exc_info=True)
     return released + sweep_settled_media(db)
 
 
@@ -528,12 +542,13 @@ def _history_mentions(conn, references, after_id=0):
     prefixes = sorted({reference['sha256'] for reference in references})
     # The digests are ONE bound JSON array, never one ``instr`` term each: the statement's size
     # must not grow with the candidate count (SQLite's expression-depth limit fails at ~1000 terms).
-    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content FROM messages '
-             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))' + (' AND id>?' if after_id else ''))
+    query = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT content, api_content FROM messages '
+             'WHERE EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value) OR instr(api_content, digests.value))' + (' AND id>?' if after_id else ''))
     mentioned = set()
-    for (content,) in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
-        text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
-        mentioned.update(raw for needle, raw in needles.items() if needle in text)
+    for row in conn.execute(query, (json.dumps(prefixes), *((after_id,) if after_id else ()))):
+        for content in row:
+            text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
+            mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
 
 
@@ -545,24 +560,15 @@ def _collectable(references, root):
 def release_unheld_media(db, references, *, retain_history=True):
     """Delete unowned references, preserving accepted admission and retained transcript owners.
 
-    The history owner check is one read-snapshot pass over messages, outside the write lock; under
-    the lock only rows inserted after that snapshot (an indexed id range) are re-checked. A new
-    transcript mention of a retained image comes from an admission holding it (re-checked under the
-    lock) or from a copied row (branch/compress insert, caught by the range)."""
+    History is rechecked under the write lock, including existing rows: api_content can be
+    backfilled in place after the initial snapshot, without increasing the row id."""
     root = _media_root()
     references = _collectable(references or (), root)
     if not references:
         return 0
-    seen, last_id = set(), 0
     if retain_history:
         with db._read_ctx() as conn:
-            conn.execute('BEGIN')  # one snapshot: the id watermark and the scan agree
-            try:
-                last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
-                seen = _history_mentions(conn, references)
-            finally:
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
+            seen = _history_mentions(conn, references)
         references = [reference for reference in references if reference['path'] not in seen]
         if not references:
             return 0
@@ -572,7 +578,7 @@ def release_unheld_media(db, references, *, retain_history=True):
         if identities is None:
             return 0
         if retain_history:
-            held |= _history_mentions(conn, references, after_id=last_id)
+            held |= _history_mentions(conn, references)
         released = 0
         for reference in references:
             path = Path(reference['path'])
@@ -595,6 +601,7 @@ def release_unheld_media(db, references, *, retain_history=True):
 def restore_native_media(references):
     if not references:
         return []
+    from gateway.session_shared_media_private import is_private_path
     root = _media_root()
     paths = []
     try:
@@ -602,7 +609,7 @@ def restore_native_media(references):
             if set(reference) != {'path', 'sha256', 'size'}:
                 raise ValueError('invalid media reference')
             path = Path(reference['path'])
-            if (path.parent.parent != root or path.resolve() != path
+            if ((path.parent.parent != root and not is_private_path(path)) or path.resolve() != path
                     or path.parent.name != reference['sha256']):
                 raise ValueError('foreign media reference')
             with _open_regular(path) as source:

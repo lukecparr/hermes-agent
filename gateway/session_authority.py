@@ -1377,6 +1377,8 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     ``register=False`` builds a served secondary's authority without making it the runner's
     launch authority (``runner.session_authority``); the per-home registry owns the lookup.
     """
+    from gateway import session_automation
+    session_automation.SHARED_THREAD_MEDIA_V1 = False
     if db is None:
         db = getattr(runner._session_db, '_db', runner._session_db)
     # Resolved off-loop before any state is published: the rest of the bring-up runs without
@@ -1389,6 +1391,21 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, db, epoch)
+    # Never advertise or accept attachments until this profile's recovery succeeds.
+    # The plugin contract is process-wide, so multiplexing cannot safely opt in.
+    from hermes_cli.config import load_config
+    config = load_config()
+    gateway_config = config.get('gateway', {}) if isinstance(config, dict) else {}
+    enabled = isinstance(gateway_config, dict) and gateway_config.get('shared_thread_attachments_v1') is True
+    if enabled and getattr(getattr(runner, 'config', None), 'multiplex_profiles', False):
+        raise RuntimeError('shared-thread attachments do not support multiplex profiles')
+    from gateway.session_shared_media_private import sweep_private
+    try:
+        await asyncio.to_thread(sweep_private, db, validate=enabled)
+    except Exception as exc:
+        if enabled:
+            raise RuntimeError('shared-thread attachment recovery failed; capability remains disabled') from exc
+        logger.warning('Private media recovery failed; retaining files', exc_info=True)
     await asyncio.to_thread(backfill_legacy_session_owners, db)
     await asyncio.to_thread(backfill_compression_created_sources, db)
     authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, db=db, epoch=epoch)
@@ -1410,4 +1427,5 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     epochs[db_key] = epoch
     from gateway.session_local_recovery import recover_local_sessions
     recover_local_sessions(authority)
+    session_automation.SHARED_THREAD_MEDIA_V1 = enabled
     return authority
