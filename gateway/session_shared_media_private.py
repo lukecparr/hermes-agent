@@ -187,11 +187,15 @@ def recover_private(root, db, *, older_than):
     return db._execute_write(collect)
 
 
-def sweep_private(db, *, blocking=True):
-    """Sweep an existing namespace without creating one for unrelated profiles."""
+def sweep_private(db, *, blocking=True, validate=False):
+    """Sweep existing storage; opt-in startup also validates/creates its root."""
     import time
     from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
-    if not private_root().exists():
+    if not validate and not private_root().exists():
         return 0
     with private_store(blocking=blocking) as root:
+        if validate:
+            inspect_private_owners(root)
+            if Path(db.db_path).resolve() != (get_hermes_home() / 'state.db').resolve():
+                raise ValueError('foreign profile database')
         return recover_private(root, db, older_than=time.time() - MEDIA_CACHE_MAX_AGE_HOURS * 3600)

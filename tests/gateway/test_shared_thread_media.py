@@ -19,6 +19,7 @@ def test_real_gateway_admission_sigkill_recovery(tmp_path, monkeypatch, kill_poi
     from hermes_state import SessionDB
     import time
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    (tmp_path / 'config.yaml').write_text('gateway:\n  shared_thread_attachments_v1: true\n')
     code = r'''
 import asyncio, json, os, signal, sys
 from pathlib import Path
@@ -31,7 +32,6 @@ from hermes_constants import get_hermes_home
 from plugins.platforms.discord.adapter import DiscordAdapter
 import gateway.session_automation as automation
 SessionAuthority._schedule = lambda self, ref: None
-automation.SHARED_THREAD_MEDIA_V1 = True
 original = automation._write_automation
 def crash(*args, **kwargs):
     if sys.argv[1] == 'before':

@@ -17,7 +17,7 @@ from hermes_state_runtime import RuntimeStoreError, admit_session_input, list_se
 logger = logging.getLogger(__name__)
 
 # The shared-thread plugin uses this explicit contract to gate browser uploads.
-SHARED_THREAD_MEDIA_V1 = False  # fail closed until orphan recovery is verified
+SHARED_THREAD_MEDIA_V1 = False  # published only after configured startup recovery succeeds
 
 
 def producer_identity(runner, event):
